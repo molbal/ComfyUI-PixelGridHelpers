@@ -8,6 +8,29 @@ def hex_to_rgb(hex_str):
 def rgb_to_hex(rgb):
     return '#{:02x}{:02x}{:02x}'.format(int(rgb[0]), int(rgb[1]), int(rgb[2]))
 
+
+def _srgb_to_linear(t):
+    return torch.where(
+        t <= 0.04045,
+        t / 12.92,
+        ((t + 0.055) / 1.055) ** 2.4,
+    )
+
+
+def _srgb_to_oklab(t):
+    r, g, b = _srgb_to_linear(t).unbind(dim=-1)
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).clamp_min(0) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).clamp_min(0) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).clamp_min(0) ** (1 / 3)
+    return torch.stack(
+        (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ),
+        dim=-1,
+    )
+
 class PixelGrid_CreateSolidColorImage:
     @classmethod
     def INPUT_TYPES(cls):
@@ -126,11 +149,13 @@ class PixelGrid_ApplyPalette:
 
         # Flatten image
         pixels = image.reshape(-1, 3)
-        
-        # Find nearest color
-        dists = torch.cdist(pixels, palette) # [N_pixels, N_palette]
+
+        # Find nearest color using Oklab perceptual distance
+        pixels_oklab = _srgb_to_oklab(pixels)
+        palette_oklab = _srgb_to_oklab(palette)
+        dists = torch.cdist(pixels_oklab, palette_oklab) # [N_pixels, N_palette]
         labels = torch.argmin(dists, dim=1)
-        
+
         # Map
         new_pixels = palette[labels]
         result = new_pixels.reshape(image.shape)
