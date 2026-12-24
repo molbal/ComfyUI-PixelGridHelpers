@@ -150,10 +150,15 @@ class PixelGrid_ApplyPalette:
         # Flatten image
         pixels = image.reshape(-1, 3)
 
-        # Find nearest color using Oklab perceptual distance
+        # Find nearest color using Oklab perceptual distance.
+        # Chroma (a, b) is scaled up so hue differences stay significant for
+        # dark colors, where Oklab compresses chroma toward zero and would
+        # otherwise let lightness dominate and cause hue drift (e.g. dark
+        # blue/purple mapping to brown).
         pixels_oklab = _srgb_to_oklab(pixels)
         palette_oklab = _srgb_to_oklab(palette)
-        dists = torch.cdist(pixels_oklab, palette_oklab) # [N_pixels, N_palette]
+        chroma_scale = torch.tensor([1.0, 3.0, 3.0], dtype=torch.float32, device=image.device)
+        dists = torch.cdist(pixels_oklab * chroma_scale, palette_oklab * chroma_scale) # [N_pixels, N_palette]
         labels = torch.argmin(dists, dim=1)
 
         # Map
