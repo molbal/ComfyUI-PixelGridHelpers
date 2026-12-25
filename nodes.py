@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import re
 
 def hex_to_rgb(hex_str):
@@ -159,7 +160,33 @@ class PixelGrid_ApplyPalette:
         palette_oklab = _srgb_to_oklab(palette)
         chroma_scale = torch.tensor([1.0, 3.0, 3.0], dtype=torch.float32, device=image.device)
         dists = torch.cdist(pixels_oklab * chroma_scale, palette_oklab * chroma_scale) # [N_pixels, N_palette]
-        labels = torch.argmin(dists, dim=1)
+
+        # Track confidence: ratio of nearest to second-nearest distance.
+        # Values near 1.0 mean the pixel sits near a palette boundary and
+        # small input noise can flip it between two palette entries.
+        top2 = torch.topk(dists, k=2, dim=1, largest=False)
+        labels = top2.indices[:, 0]
+        confidence = top2.values[:, 0] / (top2.values[:, 1] + 1e-6)
+
+        # Spatial regularization: snap uncertain pixels to the majority label
+        # of their 3x3 neighborhood. This cleans up noise-induced splitting
+        # in regions that should be uniform, while confident pixels (clear
+        # nearest match) and areas without a strong majority are untouched.
+        batch, height, width, _ = image.shape
+        labels_img = labels.view(batch, height, width)
+        confidence_img = confidence.view(batch, height, width)
+
+        padded = F.pad(labels_img, (1, 1, 1, 1), mode="replicate")
+        neighborhoods = padded.unfold(1, 3, 1).unfold(2, 3, 1).reshape(batch, height, width, 9)
+
+        # Count how many times each neighborhood label appears (pairwise
+        # comparison avoids a large one-hot tensor).
+        counts = (neighborhoods.unsqueeze(-1) == neighborhoods.unsqueeze(-2)).sum(dim=-1)
+        majority_count = counts.max(dim=-1).values
+        majority_label = neighborhoods.gather(-1, counts.argmax(dim=-1, keepdim=True)).squeeze(-1)
+
+        snap = (confidence_img > 0.8) & (majority_count >= 6) & (labels_img != majority_label)
+        labels = torch.where(snap, majority_label, labels_img).reshape(-1)
 
         # Map
         new_pixels = palette[labels]
