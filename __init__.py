@@ -34,4 +34,12 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PixelGrid_HexToNames": "Pixel Grid: HEX to Color Names"
 }
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+WEB_DIRECTORY = "./web"
+
+try:
+    from .palette_picker import comfy_entrypoint
+except ImportError:
+    # comfy_api.latest is not available on older ComfyUI versions
+    pass
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
