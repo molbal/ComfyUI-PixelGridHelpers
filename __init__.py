@@ -36,8 +36,15 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 WEB_DIRECTORY = "./web"
 
+# V3 nodes are registered through NODE_CLASS_MAPPINGS alongside V1 nodes.
+# ComfyUI's loader uses if/elif: when NODE_CLASS_MAPPINGS exists, comfy_entrypoint
+# is never called. V3 node classes carry their own V1-compatible interface
+# (INPUT_TYPES, RETURN_TYPES, etc. are derived from the schema), so adding the
+# class to the mappings is sufficient.
 try:
-    from .palette_picker import comfy_entrypoint
+    from .palette_picker import PixelGridPalettePicker
+    NODE_CLASS_MAPPINGS["PixelGrid_PalettePicker"] = PixelGridPalettePicker
+    NODE_DISPLAY_NAME_MAPPINGS["PixelGrid_PalettePicker"] = "Pixel Grid: Palette Picker"
 except ImportError:
     # comfy_api.latest is not available on older ComfyUI versions
     pass
