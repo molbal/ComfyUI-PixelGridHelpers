@@ -9,6 +9,7 @@ from .nodes import (
 )
 from .autofixer import PixelGrid_Autofixer
 from .color_names import PixelGrid_HexToNames
+from .save_nodes import PixelGrid_SaveWebPAndAseprite
 
 NODE_CLASS_MAPPINGS = {
     "PixelGrid_KMeans": PixelGrid_KMeans,
@@ -19,7 +20,8 @@ NODE_CLASS_MAPPINGS = {
     "GridMedianFixer": GridMedianFixer,
     "PixelGrid_CreateSolidColorImage": PixelGrid_CreateSolidColorImage,
     "PixelGrid_Autofixer": PixelGrid_Autofixer,
-    "PixelGrid_HexToNames": PixelGrid_HexToNames
+    "PixelGrid_HexToNames": PixelGrid_HexToNames,
+    "PixelGrid_SaveWebPAndAseprite": PixelGrid_SaveWebPAndAseprite,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -31,7 +33,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "GridMedianFixer": "Pixel Grid: Median Fixer",
     "PixelGrid_CreateSolidColorImage": "Pixel Grid: Create Solid Color Image",
     "PixelGrid_Autofixer": "Pixel Grid: Autofixer",
-    "PixelGrid_HexToNames": "Pixel Grid: HEX to Color Names"
+    "PixelGrid_HexToNames": "Pixel Grid: HEX to Color Names",
+    "PixelGrid_SaveWebPAndAseprite": "Pixel Grid: Save WebP + Aseprite",
 }
 
 WEB_DIRECTORY = "./web"
