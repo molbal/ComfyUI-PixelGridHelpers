@@ -11,6 +11,7 @@ def rgb_to_hex(rgb):
 
 
 def _srgb_to_linear(t):
+    t = t.clamp(0.0, 1.0)
     return torch.where(
         t <= 0.04045,
         t / 12.92,
@@ -31,6 +32,63 @@ def _srgb_to_oklab(t):
         ),
         dim=-1,
     )
+
+
+def _chroma_gated_oklab_cost(src_ok, pal_ok, chroma_weight=2.0, neutral_bias=1.5):
+    """Squared OKLab distance that protects neutrals from chroma noise.
+
+    Chroma weighting ramps smoothly from 1.0 on near-neutral pixels up to
+    chroma_weight once source chroma clears the noise floor (C > 0.015).
+    neutral_bias penalizes saturated palette entries on low-chroma sources.
+    """
+    chroma = torch.hypot(src_ok[:, 1], src_ok[:, 2])
+    t = ((chroma - 0.015) / 0.045).clamp(0.0, 1.0)
+    w_c2 = (1.0 + t * (chroma_weight - 1.0)).square().unsqueeze(1)
+
+    diff = src_ok.unsqueeze(1) - pal_ok.unsqueeze(0)
+    d2 = diff[..., 0].square() + w_c2 * (diff[..., 1].square() + diff[..., 2].square())
+
+    if neutral_bias > 0.0:
+        pal_c2 = (pal_ok[:, 1].square() + pal_ok[:, 2].square()).unsqueeze(0)
+        d2 = d2 + ((1.0 - t) * neutral_bias).unsqueeze(1) * pal_c2
+    return d2
+
+
+def _weighted_oklab_clusters(frame, max_clusters, iters=12):
+    """Deterministic OKLab clustering keyed on 8-bit unique RGB values.
+
+    Uses weighted farthest-point seeding (min_d2 * sqrt(count)) so small
+    high-contrast details keep their own cluster. Returns
+    (centroids_oklab, cluster_assign_per_unique, inverse_indices_per_pixel).
+    """
+    pixels_u8 = (frame.detach().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).reshape(-1, 3)
+    unique_u8, inv, counts = torch.unique(
+        pixels_u8, dim=0, return_inverse=True, return_counts=True
+    )
+    u_ok = _srgb_to_oklab(unique_u8.to(torch.float32) / 255.0)
+    if unique_u8.shape[0] <= max_clusters:
+        return u_ok, torch.arange(unique_u8.shape[0], device=frame.device), inv
+
+    weights = counts.to(torch.float32)
+    sqrt_w = weights.sqrt()
+    centroids = torch.empty((max_clusters, 3), dtype=torch.float32, device=frame.device)
+    centroids[0] = u_ok[weights.argmax()]
+    min_d2 = (u_ok - centroids[0]).square().sum(dim=-1)
+    for c in range(1, max_clusters):
+        centroids[c] = u_ok[(min_d2 * sqrt_w).argmax()]
+        d2 = (u_ok - centroids[c]).square().sum(dim=-1)
+        min_d2 = torch.minimum(min_d2, d2)
+
+    assign = torch.zeros(u_ok.shape[0], dtype=torch.long, device=frame.device)
+    for _ in range(iters):
+        assign = torch.cdist(u_ok, centroids).argmin(dim=1)
+        for c in range(max_clusters):
+            mask = assign == c
+            if mask.any():
+                cw = weights[mask].unsqueeze(-1)
+                centroids[c] = (u_ok[mask] * cw).sum(dim=0) / cw.sum()
+
+    return centroids, assign, inv
 
 class PixelGrid_CreateSolidColorImage:
     @classmethod
@@ -124,13 +182,64 @@ class PixelGrid_KMeans:
 
 class PixelGrid_ApplyPalette:
     """Node 2: Enforce Provided Color Palette"""
+
     @classmethod
-    def INPUT_TYPES(s):
+    def INPUT_TYPES(cls):
         return {
             "required": {
                 "image": ("IMAGE",),
                 "hex_palette": ("STRING", {"multiline": True, "default": "#000000, #FFFFFF"}),
-            }
+            },
+            "optional": {
+                "pre_cluster_colors": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 64,
+                        "tooltip": "0 skips pre-clustering; 12-24 collapses flat noisy panels before palette mapping.",
+                    },
+                ),
+                "chroma_weight": (
+                    "FLOAT",
+                    {
+                        "default": 2.0,
+                        "min": 0.5,
+                        "max": 4.0,
+                        "step": 0.1,
+                        "tooltip": "Scales chroma error on saturated colors without amplifying dark neutral noise.",
+                    },
+                ),
+                "neutral_bias": (
+                    "FLOAT",
+                    {
+                        "default": 1.5,
+                        "min": 0.0,
+                        "max": 5.0,
+                        "step": 0.1,
+                        "tooltip": "Prefers lower-chroma palette entries when matching near-neutral pixels.",
+                    },
+                ),
+                "smoothness": (
+                    "FLOAT",
+                    {
+                        "default": 0.025,
+                        "min": 0.0,
+                        "max": 0.15,
+                        "step": 0.005,
+                        "tooltip": "OKLab spatial smoothness (Potts energy). 0 disables neighbor cleanup.",
+                    },
+                ),
+                "icm_iters": (
+                    "INT",
+                    {
+                        "default": 4,
+                        "min": 1,
+                        "max": 12,
+                        "tooltip": "Checkerboard coordinate-descent passes when smoothness > 0.",
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "STRING")
@@ -138,61 +247,109 @@ class PixelGrid_ApplyPalette:
     FUNCTION = "apply_palette"
     CATEGORY = "Pixel Grid Helpers"
 
-    def apply_palette(self, image, hex_palette):
-        # Parse hex string
-        hex_codes = [x.strip() for x in hex_palette.split(',') if x.strip()]
-        if not hex_codes:
+    def apply_palette(
+        self,
+        image,
+        hex_palette,
+        pre_cluster_colors=0,
+        chroma_weight=2.0,
+        neutral_bias=1.5,
+        smoothness=0.025,
+        icm_iters=4,
+    ):
+        raw_codes = [x.strip() for x in hex_palette.split(",") if x.strip()]
+        if not raw_codes:
             return (image, hex_palette)
 
-        # Create Palette Tensor [K, 3]
-        rgb_list = [hex_to_rgb(h) for h in hex_codes]
+        dedup_hex = []
+        seen = set()
+        for code in raw_codes:
+            norm = code.lower() if code.startswith("#") else f"#{code.lower()}"
+            if norm not in seen:
+                seen.add(norm)
+                dedup_hex.append(norm)
+
+        rgb_list = [hex_to_rgb(h) for h in dedup_hex]
         palette = torch.tensor(rgb_list, dtype=torch.float32, device=image.device) / 255.0
+        k = palette.shape[0]
+        if k == 1:
+            result = palette[0].view(1, 1, 1, 3).expand_as(image).clone().to(dtype=image.dtype)
+            return (result, dedup_hex[0])
 
-        # Flatten image
-        pixels = image.reshape(-1, 3)
-
-        # Find nearest color using Oklab perceptual distance.
-        # Chroma (a, b) is scaled up so hue differences stay significant for
-        # dark colors, where Oklab compresses chroma toward zero and would
-        # otherwise let lightness dominate and cause hue drift (e.g. dark
-        # blue/purple mapping to brown).
-        pixels_oklab = _srgb_to_oklab(pixels)
-        palette_oklab = _srgb_to_oklab(palette)
-        chroma_scale = torch.tensor([1.0, 3.0, 3.0], dtype=torch.float32, device=image.device)
-        dists = torch.cdist(pixels_oklab * chroma_scale, palette_oklab * chroma_scale) # [N_pixels, N_palette]
-
-        # Track confidence: ratio of nearest to second-nearest distance.
-        # Values near 1.0 mean the pixel sits near a palette boundary and
-        # small input noise can flip it between two palette entries.
-        top2 = torch.topk(dists, k=2, dim=1, largest=False)
-        labels = top2.indices[:, 0]
-        confidence = top2.values[:, 0] / (top2.values[:, 1] + 1e-6)
-
-        # Spatial regularization: snap uncertain pixels to the majority label
-        # of their 3x3 neighborhood. This cleans up noise-induced splitting
-        # in regions that should be uniform, while confident pixels (clear
-        # nearest match) and areas without a strong majority are untouched.
+        pal_ok = _srgb_to_oklab(palette)
         batch, height, width, _ = image.shape
-        labels_img = labels.view(batch, height, width)
-        confidence_img = confidence.view(batch, height, width)
+        chunk_size = 65536
+        lam = smoothness * smoothness
 
-        padded = F.pad(labels_img, (1, 1, 1, 1), mode="replicate")
-        neighborhoods = padded.unfold(1, 3, 1).unfold(2, 3, 1).reshape(batch, height, width, 9)
+        if smoothness > 0.0:
+            yy, xx = torch.meshgrid(
+                torch.arange(height, device=image.device),
+                torch.arange(width, device=image.device),
+                indexing="ij",
+            )
+            parity = (yy + xx) & 1
 
-        # Count how many times each neighborhood label appears (pairwise
-        # comparison avoids a large one-hot tensor).
-        counts = (neighborhoods.unsqueeze(-1) == neighborhoods.unsqueeze(-2)).sum(dim=-1)
-        majority_count = counts.max(dim=-1).values
-        majority_label = neighborhoods.gather(-1, counts.argmax(dim=-1, keepdim=True)).squeeze(-1)
+        frame_labels = []
+        for b in range(batch):
+            frame = image[b]
+            flat_ok = _srgb_to_oklab(frame.reshape(-1, 3).to(torch.float32))
+            num_pixels = flat_ok.shape[0]
 
-        snap = (confidence_img > 0.8) & (majority_count >= 6) & (labels_img != majority_label)
-        labels = torch.where(snap, majority_label, labels_img).reshape(-1)
+            if pre_cluster_colors > 0:
+                centroids, cluster_assign, inv = _weighted_oklab_clusters(
+                    frame, pre_cluster_colors
+                )
+                centroid_cost = _chroma_gated_oklab_cost(
+                    centroids, pal_ok, chroma_weight, neutral_bias
+                )
+                labels = centroid_cost.argmin(dim=1)[cluster_assign[inv]]
+            else:
+                labels = torch.empty(num_pixels, dtype=torch.long, device=image.device)
 
-        # Map
-        new_pixels = palette[labels]
-        result = new_pixels.reshape(image.shape)
+            if smoothness > 0.0:
+                cost_chunks = []
+                for start in range(0, num_pixels, chunk_size):
+                    c = _chroma_gated_oklab_cost(
+                        flat_ok[start : start + chunk_size],
+                        pal_ok,
+                        chroma_weight,
+                        neutral_bias,
+                    )
+                    cost_chunks.append(c)
+                    if pre_cluster_colors == 0:
+                        labels[start : start + chunk_size] = c.argmin(dim=1)
+                data_cost = torch.cat(cost_chunks, dim=0).view(height, width, k)
+                labels_hw = labels.view(height, width)
 
-        return (result, hex_palette)
+                for _ in range(icm_iters):
+                    for phase in (0, 1):
+                        oh = F.one_hot(labels_hw, num_classes=k).to(torch.float32)
+                        agree = torch.zeros_like(oh)
+                        agree[1:] += oh[:-1]
+                        agree[:-1] += oh[1:]
+                        agree[:, 1:] += oh[:, :-1]
+                        agree[:, :-1] += oh[:, 1:]
+                        proposed = (data_cost - lam * agree).argmin(dim=-1)
+                        labels_hw = torch.where(parity == phase, proposed, labels_hw)
+                frame_labels.append(labels_hw)
+            else:
+                if pre_cluster_colors == 0:
+                    for start in range(0, num_pixels, chunk_size):
+                        c = _chroma_gated_oklab_cost(
+                            flat_ok[start : start + chunk_size],
+                            pal_ok,
+                            chroma_weight,
+                            neutral_bias,
+                        )
+                        labels[start : start + chunk_size] = c.argmin(dim=1)
+                frame_labels.append(labels.view(height, width))
+
+        all_labels = torch.stack(frame_labels, dim=0)
+        result = palette[all_labels].to(dtype=image.dtype)
+        used_indices = torch.unique(all_labels, sorted=True).tolist()
+        used_hex = ", ".join(dedup_hex[i] for i in used_indices)
+        return (result, used_hex)
+
 
 class PixelGrid_MergeSimilar:
     """Node 3: Merge Similar Colors by Threshold"""

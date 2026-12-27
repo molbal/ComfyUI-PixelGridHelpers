@@ -321,13 +321,36 @@ def _source_palette(images, max_colors=None):
     return palette
 
 
+def _oklab_tensor(t):
+    """Vectorized sRGB [0,1] -> Oklab for tensors shaped [..., 3]."""
+    t = t.clamp(0.0, 1.0)
+    linear = torch.where(
+        t <= 0.04045,
+        t / 12.92,
+        ((t + 0.055) / 1.055) ** 2.4,
+    )
+    r, g, b = linear.unbind(dim=-1)
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).clamp_min(0) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).clamp_min(0) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).clamp_min(0) ** (1 / 3)
+    return torch.stack(
+        (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ),
+        dim=-1,
+    )
+
+
 def _map_palette(images, palette):
-    flat = images.reshape(-1, 3).to(torch.float32)
-    palette_float = palette.to(torch.float32)
-    mapped = torch.empty_like(flat, dtype=torch.uint8)
-    for start in range(0, len(flat), 65536):
-        chunk = flat[start : start + 65536]
-        nearest = torch.cdist(chunk, palette_float).argmin(dim=1)
+    flat_u8 = images.reshape(-1, 3)
+    flat_ok = _oklab_tensor(flat_u8.to(torch.float32) / 255.0)
+    palette_ok = _oklab_tensor(palette.to(torch.float32) / 255.0)
+    mapped = torch.empty_like(flat_u8, dtype=torch.uint8)
+    for start in range(0, len(flat_u8), 65536):
+        chunk = flat_ok[start : start + 65536]
+        nearest = torch.cdist(chunk, palette_ok).argmin(dim=1)
         mapped[start : start + len(chunk)] = palette[nearest]
     return mapped.reshape(images.shape)
 
@@ -758,14 +781,6 @@ def _clean_small_islands(image, protection=None):
         target_lab = lab(target)
         perceptual_distance = _distance(source_lab, target_lab)
         if perceptual_distance > 0.065:
-            continue
-        chroma_distance = math.hypot(
-            source_lab[1] - target_lab[1], source_lab[2] - target_lab[2]
-        )
-        if (
-            (source_lab[0] < 0.32 or source_lab[0] > 0.92)
-            and perceptual_distance > 0.055
-        ) or (perceptual_distance > 0.10 and chroma_distance > 0.045):
             continue
 
         local_support = sum(colors[point] == target for point in patch) / len(patch)

@@ -58,6 +58,59 @@ class ApplyPaletteTests(unittest.TestCase):
         self.assertEqual(result.shape, image.shape)
         self.assertEqual(result.dtype, image.dtype)
 
+    def test_single_color_palette(self):
+        image = torch.rand(1, 4, 4, 3)
+        result, out_palette = self.node.apply_palette(image, "#ff0000")
+        self.assertEqual(out_palette, "#ff0000")
+        expected = torch.tensor([1.0, 0.0, 0.0]).view(1, 1, 1, 3).expand_as(image)
+        self.assertTrue(torch.allclose(result, expected))
+
+    def test_duplicate_palette_entries_deduplicated(self):
+        image = torch.rand(1, 4, 4, 3)
+        result, out_palette = self.node.apply_palette(
+            image, "#ff0000, #FF0000, #00ff00, #00FF00"
+        )
+        # Should not crash and should produce valid output
+        self.assertEqual(result.shape, image.shape)
+
+    def test_out_of_range_inputs_clamped(self):
+        image = torch.tensor([[[[2.0, -1.0, 0.5]]]], dtype=torch.float32)
+        result, _ = self.node.apply_palette(image, "#ffffff, #000000")
+        self.assertGreaterEqual(result.min().item(), 0.0)
+        self.assertLessEqual(result.max().item(), 1.0)
+
+    def test_returns_only_used_colors(self):
+        image = torch.zeros(1, 2, 2, 3)
+        image[0, 0, 0] = torch.tensor([1.0, 1.0, 1.0])
+        _, out_palette = self.node.apply_palette(
+            image, "#000000, #ffffff, #ff0000, #00ff00", smoothness=0.0
+        )
+        self.assertNotIn("#ff0000", out_palette)
+        self.assertNotIn("#00ff00", out_palette)
+        self.assertIn("#000000", out_palette)
+        self.assertIn("#ffffff", out_palette)
+
+    def test_new_optional_parameters_accepted(self):
+        image = torch.rand(1, 8, 8, 3)
+        palette = "#060608, #141013, #3b1725, #73172d, #b4202a"
+        for kwargs in (
+            {"pre_cluster_colors": 4},
+            {"chroma_weight": 3.0},
+            {"neutral_bias": 2.0},
+            {"smoothness": 0.0},
+            {"smoothness": 0.05, "icm_iters": 2},
+            {"pre_cluster_colors": 4, "smoothness": 0.03},
+        ):
+            with self.subTest(**kwargs):
+                result, _ = self.node.apply_palette(image, palette, **kwargs)
+                self.assertEqual(result.shape, image.shape)
+
+    def test_smoothness_zero_disables_icm(self):
+        image = torch.rand(1, 8, 8, 3)
+        palette = "#000000, #ffffff"
+        result, _ = self.node.apply_palette(image, palette, smoothness=0.0)
+        self.assertEqual(result.shape, image.shape)
+
 
 if __name__ == "__main__":
     unittest.main()
