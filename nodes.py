@@ -34,13 +34,82 @@ def _srgb_to_oklab(t):
     )
 
 
-def _chroma_gated_oklab_cost(src_ok, pal_ok, chroma_weight=2.0, neutral_bias=1.5):
-    """Squared OKLab distance that protects neutrals from chroma noise.
+def _flatten_regions_oklab(img_ok, threshold=0.045):
+    """Merge 4-connected pixels within OKLab threshold to a single flat region mean."""
+    height, width, _ = img_ok.shape
+    n = height * width
+    if threshold <= 0.0 or n == 0:
+        return img_ok
 
-    Chroma weighting ramps smoothly from 1.0 on near-neutral pixels up to
-    chroma_weight once source chroma clears the noise floor (C > 0.015).
-    neutral_bias penalizes saturated palette entries on low-chroma sources.
-    """
+    if n > 262144:
+        cur = img_ok
+        inv_2s2 = 0.5 / max(threshold * threshold, 1e-8)
+        for _ in range(4):
+            padded = F.pad(cur.permute(2, 0, 1).unsqueeze(0), (1, 1, 1, 1), mode="replicate")
+            patches = padded.unfold(2, 3, 1).unfold(3, 3, 1).squeeze(0)
+            patches = patches.permute(1, 2, 3, 4, 0).reshape(height, width, 9, 3)
+            d2 = (patches - cur.unsqueeze(2)).square().sum(dim=-1)
+            w = torch.exp(-d2 * inv_2s2)
+            cur = (patches * w.unsqueeze(-1)).sum(dim=2) / w.sum(dim=2, keepdim=True)
+        return cur
+
+    data = img_ok.detach().cpu().reshape(n, 3).tolist()
+    visited = bytearray(n)
+    out = [None] * n
+    thr2 = threshold * threshold
+    seed_thr2 = (threshold * 1.25) ** 2
+
+    for start in range(n):
+        if visited[start]:
+            continue
+        visited[start] = 1
+        sL, sA, sB = data[start]
+        sumL, sumA, sumB = sL, sA, sB
+        comp = [start]
+        head = 0
+        while head < len(comp):
+            idx = comp[head]
+            head += 1
+            cnt = len(comp)
+            mL = sumL / cnt
+            mA = sumA / cnt
+            mB = sumB / cnt
+            y = idx // width
+            x = idx - y * width
+
+            neighbors = []
+            if x > 0:
+                neighbors.append(idx - 1)
+            if x + 1 < width:
+                neighbors.append(idx + 1)
+            if y > 0:
+                neighbors.append(idx - width)
+            if y + 1 < height:
+                neighbors.append(idx + width)
+
+            for nb in neighbors:
+                if visited[nb]:
+                    continue
+                nL, nA, nB = data[nb]
+                d_m = (nL - mL) ** 2 + (nA - mA) ** 2 + (nB - mB) ** 2
+                d_s = (nL - sL) ** 2 + (nA - sA) ** 2 + (nB - sB) ** 2
+                if d_m <= thr2 and d_s <= seed_thr2:
+                    visited[nb] = 1
+                    comp.append(nb)
+                    sumL += nL
+                    sumA += nA
+                    sumB += nB
+
+        cnt = len(comp)
+        avg = (sumL / cnt, sumA / cnt, sumB / cnt)
+        for idx in comp:
+            out[idx] = avg
+
+    return torch.tensor(out, dtype=img_ok.dtype, device=img_ok.device).reshape(height, width, 3)
+
+
+def _chroma_gated_oklab_dist(src_ok, pal_ok, chroma_weight=1.0, neutral_bias=1.5):
+    """Linear OKLab distance that protects near-neutrals without skewing muted browns."""
     chroma = torch.hypot(src_ok[:, 1], src_ok[:, 2])
     t = ((chroma - 0.015) / 0.045).clamp(0.0, 1.0)
     w_c2 = (1.0 + t * (chroma_weight - 1.0)).square().unsqueeze(1)
@@ -51,44 +120,43 @@ def _chroma_gated_oklab_cost(src_ok, pal_ok, chroma_weight=2.0, neutral_bias=1.5
     if neutral_bias > 0.0:
         pal_c2 = (pal_ok[:, 1].square() + pal_ok[:, 2].square()).unsqueeze(0)
         d2 = d2 + ((1.0 - t) * neutral_bias).unsqueeze(1) * pal_c2
-    return d2
+    return torch.sqrt(d2.clamp_min(1e-12))
 
 
-def _weighted_oklab_clusters(frame, max_clusters, iters=12):
-    """Deterministic OKLab clustering keyed on 8-bit unique RGB values.
+def _absorb_minor_colors(labels_hw, pal_ok, absorb_distance=0.07, size_ratio=0.25):
+    """Merge tiny palette clusters into a much larger nearby used palette color."""
+    if absorb_distance <= 0.0 or size_ratio <= 0.0:
+        return labels_hw
+    k = pal_ok.shape[0]
+    counts = torch.bincount(labels_hw.reshape(-1), minlength=k)
+    used = torch.nonzero(counts > 0, as_tuple=False).squeeze(-1)
+    if used.numel() <= 1:
+        return labels_hw
 
-    Uses weighted farthest-point seeding (min_d2 * sqrt(count)) so small
-    high-contrast details keep their own cluster. Returns
-    (centroids_oklab, cluster_assign_per_unique, inverse_indices_per_pixel).
-    """
-    pixels_u8 = (frame.detach().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).reshape(-1, 3)
-    unique_u8, inv, counts = torch.unique(
-        pixels_u8, dim=0, return_inverse=True, return_counts=True
-    )
-    u_ok = _srgb_to_oklab(unique_u8.to(torch.float32) / 255.0)
-    if unique_u8.shape[0] <= max_clusters:
-        return u_ok, torch.arange(unique_u8.shape[0], device=frame.device), inv
+    order = used[torch.argsort(counts[used], stable=True)]
+    remap = torch.arange(k, device=labels_hw.device)
+    pal_dist = torch.cdist(pal_ok, pal_ok)
+    active_counts = counts.clone()
 
-    weights = counts.to(torch.float32)
-    sqrt_w = weights.sqrt()
-    centroids = torch.empty((max_clusters, 3), dtype=torch.float32, device=frame.device)
-    centroids[0] = u_ok[weights.argmax()]
-    min_d2 = (u_ok - centroids[0]).square().sum(dim=-1)
-    for c in range(1, max_clusters):
-        centroids[c] = u_ok[(min_d2 * sqrt_w).argmax()]
-        d2 = (u_ok - centroids[c]).square().sum(dim=-1)
-        min_d2 = torch.minimum(min_d2, d2)
+    for idx_t in order:
+        i = int(idx_t.item())
+        c_i = int(active_counts[i].item())
+        if c_i == 0:
+            continue
+        candidates = torch.nonzero(active_counts >= c_i / size_ratio, as_tuple=False).squeeze(-1)
+        candidates = candidates[candidates != i]
+        if candidates.numel() == 0:
+            continue
+        dists = pal_dist[i, candidates]
+        best_pos = int(dists.argmin().item())
+        if float(dists[best_pos].item()) <= absorb_distance:
+            target = int(candidates[best_pos].item())
+            remap[remap == i] = target
+            active_counts[target] += c_i
+            active_counts[i] = 0
 
-    assign = torch.zeros(u_ok.shape[0], dtype=torch.long, device=frame.device)
-    for _ in range(iters):
-        assign = torch.cdist(u_ok, centroids).argmin(dim=1)
-        for c in range(max_clusters):
-            mask = assign == c
-            if mask.any():
-                cw = weights[mask].unsqueeze(-1)
-                centroids[c] = (u_ok[mask] * cw).sum(dim=0) / cw.sum()
+    return remap[labels_hw]
 
-    return centroids, assign, inv
 
 class PixelGrid_CreateSolidColorImage:
     @classmethod
@@ -191,23 +259,24 @@ class PixelGrid_ApplyPalette:
                 "hex_palette": ("STRING", {"multiline": True, "default": "#000000, #FFFFFF"}),
             },
             "optional": {
-                "pre_cluster_colors": (
-                    "INT",
+                "region_merge": (
+                    "FLOAT",
                     {
-                        "default": 0,
-                        "min": 0,
-                        "max": 64,
-                        "tooltip": "0 skips pre-clustering; 12-24 collapses flat noisy panels before palette mapping.",
+                        "default": 0.045,
+                        "min": 0.0,
+                        "max": 0.15,
+                        "step": 0.005,
+                        "tooltip": "Flattens connected panels within this OKLab threshold before snapping. 0 disables.",
                     },
                 ),
                 "chroma_weight": (
                     "FLOAT",
                     {
-                        "default": 2.0,
+                        "default": 1.0,
                         "min": 0.5,
-                        "max": 4.0,
+                        "max": 3.0,
                         "step": 0.1,
-                        "tooltip": "Scales chroma error on saturated colors without amplifying dark neutral noise.",
+                        "tooltip": "Keep near 1.0 for warm browns; raise slightly (1.2-1.4) only if dark blues desaturate.",
                     },
                 ),
                 "neutral_bias": (
@@ -217,17 +286,17 @@ class PixelGrid_ApplyPalette:
                         "min": 0.0,
                         "max": 5.0,
                         "step": 0.1,
-                        "tooltip": "Prefers lower-chroma palette entries when matching near-neutral pixels.",
+                        "tooltip": "Prefers lower-chroma palette entries on near-neutral pixels.",
                     },
                 ),
                 "smoothness": (
                     "FLOAT",
                     {
-                        "default": 0.025,
+                        "default": 0.015,
                         "min": 0.0,
-                        "max": 0.15,
+                        "max": 0.08,
                         "step": 0.005,
-                        "tooltip": "OKLab spatial smoothness (Potts energy). 0 disables neighbor cleanup.",
+                        "tooltip": "Linear OKLab bonus per agreeing 4-connected neighbor. 4x smoothness is the flip threshold.",
                     },
                 ),
                 "icm_iters": (
@@ -237,6 +306,33 @@ class PixelGrid_ApplyPalette:
                         "min": 1,
                         "max": 12,
                         "tooltip": "Checkerboard coordinate-descent passes when smoothness > 0.",
+                    },
+                ),
+                "absorb_distance": (
+                    "FLOAT",
+                    {
+                        "default": 0.07,
+                        "min": 0.0,
+                        "max": 0.20,
+                        "step": 0.005,
+                        "tooltip": "Absorbs minor competing palette colors (<25% size) within this OKLab distance. 0 disables.",
+                    },
+                ),
+                "preferred_colors": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional subset (e.g. from Palette Picker 'colors' output) favored on near ties.",
+                    },
+                ),
+                "preferred_bias": (
+                    "FLOAT",
+                    {
+                        "default": 0.025,
+                        "min": 0.0,
+                        "max": 0.08,
+                        "step": 0.005,
+                        "tooltip": "OKLab distance advantage subtracted for preferred_colors.",
                     },
                 ),
             },
@@ -251,11 +347,14 @@ class PixelGrid_ApplyPalette:
         self,
         image,
         hex_palette,
-        pre_cluster_colors=0,
-        chroma_weight=2.0,
+        region_merge=0.045,
+        chroma_weight=1.0,
         neutral_bias=1.5,
-        smoothness=0.025,
+        smoothness=0.015,
         icm_iters=4,
+        absorb_distance=0.07,
+        preferred_colors="",
+        preferred_bias=0.025,
     ):
         raw_codes = [x.strip() for x in hex_palette.split(",") if x.strip()]
         if not raw_codes:
@@ -276,10 +375,21 @@ class PixelGrid_ApplyPalette:
             result = palette[0].view(1, 1, 1, 3).expand_as(image).clone().to(dtype=image.dtype)
             return (result, dedup_hex[0])
 
+        preferred_set = set()
+        if preferred_colors and preferred_colors.strip():
+            for code in preferred_colors.split(","):
+                c = code.strip().lower()
+                if c:
+                    preferred_set.add(c if c.startswith("#") else f"#{c}")
+        pref_mask = torch.tensor(
+            [h in preferred_set for h in dedup_hex],
+            dtype=torch.bool,
+            device=image.device,
+        )
+
         pal_ok = _srgb_to_oklab(palette)
         batch, height, width, _ = image.shape
         chunk_size = 65536
-        lam = smoothness * smoothness
 
         if smoothness > 0.0:
             yy, xx = torch.meshgrid(
@@ -291,36 +401,29 @@ class PixelGrid_ApplyPalette:
 
         frame_labels = []
         for b in range(batch):
-            frame = image[b]
-            flat_ok = _srgb_to_oklab(frame.reshape(-1, 3).to(torch.float32))
+            img_ok = _srgb_to_oklab(image[b].to(torch.float32))
+            if region_merge > 0.0:
+                img_ok = _flatten_regions_oklab(img_ok, threshold=region_merge)
+
+            flat_ok = img_ok.reshape(-1, 3)
             num_pixels = flat_ok.shape[0]
 
-            if pre_cluster_colors > 0:
-                centroids, cluster_assign, inv = _weighted_oklab_clusters(
-                    frame, pre_cluster_colors
+            dist_chunks = []
+            for start in range(0, num_pixels, chunk_size):
+                d = _chroma_gated_oklab_dist(
+                    flat_ok[start : start + chunk_size],
+                    pal_ok,
+                    chroma_weight=chroma_weight,
+                    neutral_bias=neutral_bias,
                 )
-                centroid_cost = _chroma_gated_oklab_cost(
-                    centroids, pal_ok, chroma_weight, neutral_bias
-                )
-                labels = centroid_cost.argmin(dim=1)[cluster_assign[inv]]
-            else:
-                labels = torch.empty(num_pixels, dtype=torch.long, device=image.device)
+                if pref_mask.any() and preferred_bias > 0.0:
+                    d = d - pref_mask.to(d.dtype).unsqueeze(0) * preferred_bias
+                dist_chunks.append(d)
+
+            data_dist = torch.cat(dist_chunks, dim=0).view(height, width, k)
+            labels_hw = data_dist.argmin(dim=-1)
 
             if smoothness > 0.0:
-                cost_chunks = []
-                for start in range(0, num_pixels, chunk_size):
-                    c = _chroma_gated_oklab_cost(
-                        flat_ok[start : start + chunk_size],
-                        pal_ok,
-                        chroma_weight,
-                        neutral_bias,
-                    )
-                    cost_chunks.append(c)
-                    if pre_cluster_colors == 0:
-                        labels[start : start + chunk_size] = c.argmin(dim=1)
-                data_cost = torch.cat(cost_chunks, dim=0).view(height, width, k)
-                labels_hw = labels.view(height, width)
-
                 for _ in range(icm_iters):
                     for phase in (0, 1):
                         oh = F.one_hot(labels_hw, num_classes=k).to(torch.float32)
@@ -329,20 +432,13 @@ class PixelGrid_ApplyPalette:
                         agree[:-1] += oh[1:]
                         agree[:, 1:] += oh[:, :-1]
                         agree[:, :-1] += oh[:, 1:]
-                        proposed = (data_cost - lam * agree).argmin(dim=-1)
+                        proposed = (data_dist - smoothness * agree).argmin(dim=-1)
                         labels_hw = torch.where(parity == phase, proposed, labels_hw)
-                frame_labels.append(labels_hw)
-            else:
-                if pre_cluster_colors == 0:
-                    for start in range(0, num_pixels, chunk_size):
-                        c = _chroma_gated_oklab_cost(
-                            flat_ok[start : start + chunk_size],
-                            pal_ok,
-                            chroma_weight,
-                            neutral_bias,
-                        )
-                        labels[start : start + chunk_size] = c.argmin(dim=1)
-                frame_labels.append(labels.view(height, width))
+
+            if absorb_distance > 0.0:
+                labels_hw = _absorb_minor_colors(labels_hw, pal_ok, absorb_distance=absorb_distance)
+
+            frame_labels.append(labels_hw)
 
         all_labels = torch.stack(frame_labels, dim=0)
         result = palette[all_labels].to(dtype=image.dtype)

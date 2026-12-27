@@ -94,12 +94,17 @@ class ApplyPaletteTests(unittest.TestCase):
         image = torch.rand(1, 8, 8, 3)
         palette = "#060608, #141013, #3b1725, #73172d, #b4202a"
         for kwargs in (
-            {"pre_cluster_colors": 4},
-            {"chroma_weight": 3.0},
+            {"region_merge": 0.03},
+            {"region_merge": 0.0},
+            {"chroma_weight": 1.5},
             {"neutral_bias": 2.0},
             {"smoothness": 0.0},
-            {"smoothness": 0.05, "icm_iters": 2},
-            {"pre_cluster_colors": 4, "smoothness": 0.03},
+            {"smoothness": 0.03, "icm_iters": 2},
+            {"absorb_distance": 0.0},
+            {"absorb_distance": 0.1},
+            {"preferred_colors": "#060608, #141013"},
+            {"preferred_colors": "#060608", "preferred_bias": 0.05},
+            {"region_merge": 0.03, "smoothness": 0.02, "absorb_distance": 0.05},
         ):
             with self.subTest(**kwargs):
                 result, _ = self.node.apply_palette(image, palette, **kwargs)
