@@ -14,9 +14,11 @@ import torch
 
 PACKAGE_DIR = Path(__file__).parents[1]
 COMFYUI_ROOT = Path(__file__).parents[3]
+# PACKAGE_DIR must come first: both it and the ComfyUI root contain a nodes.py
 for p in (str(COMFYUI_ROOT), str(PACKAGE_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+    if p in sys.path:
+        sys.path.remove(p)
+    sys.path.insert(0, p)
 
 
 def _load_module(name, filename):
@@ -298,26 +300,228 @@ class AsepriteWriterTests(unittest.TestCase):
         self.assertEqual(cel["height"], 64)
 
 
+def _make_rgb(width=4, height=3, color=(255, 0, 0)):
+    """Create an RGB test image (what the save node receives as IMAGE)."""
+    rgb = np.zeros((height, width, 3), dtype=np.uint8)
+    rgb[:, :] = color
+    return rgb
+
+
+def _opaque_rgba(rgb):
+    """The RGBA frame the node builds from an RGB image without a mask."""
+    alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
+    return np.dstack([rgb, alpha])
+
+
+def _rgb_tensor(rgb):
+    import torch
+    return torch.from_numpy(rgb.astype(np.float32) / 255.0).unsqueeze(0)
+
+
 class SaveNodeTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
+        self.save_mod = _load_module("save_nodes", "save_nodes.py")
+        self.node = self.save_mod.PixelGrid_SaveWebPAndAseprite
+
+        # Redirect output into the temp dir
+        import folder_paths
+        self._orig_output_dir = folder_paths.get_output_directory
+        self._orig_save_path = folder_paths.get_save_image_path
+        folder_paths.get_output_directory = lambda: self.tmpdir
+        folder_paths.get_save_image_path = (
+            lambda prefix, out_dir, w=0, h=0: (self.tmpdir, "PixelGrid", 1, "", prefix)
+        )
+        self._folder_paths = folder_paths
 
     def tearDown(self):
+        self._folder_paths.get_output_directory = self._orig_output_dir
+        self._folder_paths.get_save_image_path = self._orig_save_path
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
+    def _execute(self, rgbs, **kwargs):
+        """Run the node with a list of RGB images; extras go to autogrow slots."""
+        batches = [_rgb_tensor(rgb) for rgb in rgbs]
+        extra = {f"image_{i}": b for i, b in enumerate(batches[1:])}
+        return self.node.execute(
+            image=batches[0],
+            filename_prefix="PixelGrid",
+            extra_images=extra if extra else None,
+            **kwargs,
+        )
+
+    def _written_files(self):
+        return sorted(os.listdir(self.tmpdir))
+
+    def _cel_pixels(self, parsed, frame_idx):
+        chunks = parsed["frame_data"][frame_idx]["chunks"]
+        cel = chunks[-1]
+        return np.frombuffer(cel["pixels"], dtype=np.uint8).reshape(
+            cel["height"], cel["width"], 4
+        )
+
     def test_node_contract(self):
-        save_mod = _load_module("save_nodes", "save_nodes.py")
-        cls = save_mod.PixelGrid_SaveWebPAndAseprite
-        self.assertEqual(cls.RETURN_TYPES, ())
-        self.assertEqual(cls.FUNCTION, "save_files")
-        self.assertTrue(cls.OUTPUT_NODE)
-        self.assertEqual(cls.CATEGORY, "Pixel Grid Helpers")
-        inputs = cls.INPUT_TYPES()
-        self.assertIn("image", inputs["required"])
-        self.assertIn("filename_prefix", inputs["required"])
-        self.assertIn("mask", inputs["optional"])
-        self.assertIn("frame_duration_ms", inputs["optional"])
+        schema = self.node.define_schema()
+        self.assertEqual(schema.node_id, "PixelGrid_SaveWebPAndAseprite")
+        self.assertEqual(schema.display_name, "Pixel Grid: Save WebP + Aseprite")
+        self.assertEqual(schema.category, "Pixel Grid Helpers")
+        self.assertTrue(schema.is_output_node)
+        input_ids = [i.id for i in schema.inputs]
+        for expected in (
+            "image", "extra_images", "filename_prefix", "mask",
+            "frame_duration_ms", "aap64_palette", "save_as_spritesheet",
+        ):
+            self.assertIn(expected, input_ids)
+        self.assertEqual(len(schema.outputs), 1)
+        self.assertEqual(schema.outputs[0].display_name, "hex_palette")
+        # V1-compatible interface derived from the schema
+        self.assertEqual(list(self.node.RETURN_TYPES), ["STRING"])
+        self.assertTrue(self.node.OUTPUT_NODE)
+        self.assertEqual(self.node.CATEGORY, "Pixel Grid Helpers")
+
+    def test_single_image_static_webp_and_aap64(self):
+        from PIL import Image
+        rgb = _make_rgb(4, 3, (255, 0, 0))
+        result = self._execute([rgb])
+
+        files = self._written_files()
+        self.assertEqual(files, ["PixelGrid_00001_.aseprite", "PixelGrid_00001_.webp"])
+
+        # Static WebP (single frame, not animated)
+        with Image.open(os.path.join(self.tmpdir, files[1])) as im:
+            self.assertEqual(getattr(im, "n_frames", 1), 1)
+            self.assertEqual(im.size, (4, 3))
+
+        # AAP-64 is the default palette, both in the file and the output
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, files[0]))
+        pal = parsed["frame_data"][0]["chunks"][1]
+        self.assertEqual(pal["palette_size"], 64)
+        import palette_data
+        expected = [tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) + (255,) for c in palette_data.AAP_64]
+        self.assertEqual(pal["colors"], expected)
+        self.assertEqual(result[0], ", ".join(palette_data.AAP_64))
+
+        # The cel holds the image with fully opaque alpha
+        self.assertEqual(self._cel_pixels(parsed, 0).tobytes(), _opaque_rgba(rgb).tobytes())
+
+        # UI output exposes both files; the aseprite under its own key
+        ui = result.ui
+        self.assertEqual(ui["images"][0]["filename"], "PixelGrid_00001_.webp")
+        self.assertEqual(ui["aseprite"][0]["filename"], "PixelGrid_00001_.aseprite")
+        self.assertNotIn("animated", ui)
+
+    def test_multiple_images_become_frames(self):
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+        green = _make_rgb(4, 3, (0, 255, 0))
+
+        self._execute([red, blue, green], save_as_spritesheet=True)
+
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, "PixelGrid_00001_.aseprite"))
+        self.assertEqual(parsed["frames"], 3)
+        self.assertEqual(self._cel_pixels(parsed, 0).tobytes(), _opaque_rgba(red).tobytes())
+        self.assertEqual(self._cel_pixels(parsed, 1).tobytes(), _opaque_rgba(blue).tobytes())
+        self.assertEqual(self._cel_pixels(parsed, 2).tobytes(), _opaque_rgba(green).tobytes())
+
+    def test_extra_image_slots_sort_numerically(self):
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+        green = _make_rgb(4, 3, (0, 255, 0))
+
+        # Deliberately scrambled insertion order and a two-digit suffix
+        self.node.execute(
+            image=_rgb_tensor(red),
+            filename_prefix="PixelGrid",
+            extra_images={"image_10": _rgb_tensor(green), "image_2": _rgb_tensor(blue)},
+        )
+
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, "PixelGrid_00001_.aseprite"))
+        self.assertEqual(parsed["frames"], 3)
+        self.assertEqual(self._cel_pixels(parsed, 1).tobytes(), _opaque_rgba(blue).tobytes())
+        self.assertEqual(self._cel_pixels(parsed, 2).tobytes(), _opaque_rgba(green).tobytes())
+
+    def test_batch_items_become_frames(self):
+        import torch
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+        batch = torch.from_numpy(np.stack([red, blue]).astype(np.float32) / 255.0)
+
+        self.node.execute(image=batch, filename_prefix="PixelGrid")
+
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, "PixelGrid_00001_.aseprite"))
+        self.assertEqual(parsed["frames"], 2)
+        self.assertEqual(self._cel_pixels(parsed, 1).tobytes(), _opaque_rgba(blue).tobytes())
+
+    def test_extracted_palette_when_aap64_off(self):
+        rgb = _make_rgb(4, 3, (255, 0, 0))
+        rgb[0, 0] = (0, 255, 0)
+        rgb[1, 1] = (0, 0, 255)
+        rgb[2, 2] = (255, 255, 255)
+        result = self._execute([rgb], aap64_palette=False)
+
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, "PixelGrid_00001_.aseprite"))
+        pal = parsed["frame_data"][0]["chunks"][1]
+        self.assertEqual(pal["palette_size"], 4)
+        # Output reflects the extracted palette as lowercase hex
+        expected_hex = ", ".join("#{:02x}{:02x}{:02x}".format(*c[:3]) for c in pal["colors"])
+        self.assertEqual(result[0], expected_hex)
+
+    def test_spritesheet_concatenates_horizontally(self):
+        from PIL import Image
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+
+        result = self._execute([red, blue], save_as_spritesheet=True)
+
+        with Image.open(os.path.join(self.tmpdir, "PixelGrid_00001_.webp")) as im:
+            self.assertEqual(im.size, (8, 3))
+            self.assertEqual(getattr(im, "n_frames", 1), 1)
+            pixels = np.array(im.convert("RGBA"))
+        expected = np.concatenate([_opaque_rgba(red), _opaque_rgba(blue)], axis=1)
+        self.assertEqual(pixels.tobytes(), expected.tobytes())
+        self.assertNotIn("animated", result.ui)
+
+    def test_animated_webp(self):
+        from PIL import Image
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+        green = _make_rgb(4, 3, (0, 255, 0))
+
+        result = self._execute([red, blue, green], frame_duration_ms=150)
+
+        with Image.open(os.path.join(self.tmpdir, "PixelGrid_00001_.webp")) as im:
+            self.assertEqual(im.n_frames, 3)
+            self.assertEqual(im.size, (4, 3))
+            durations = []
+            for i in range(im.n_frames):
+                im.seek(i)
+                im.load()
+                durations.append(im.info.get("duration"))
+            self.assertEqual(durations, [150, 150, 150])
+            im.seek(1)
+            self.assertEqual(np.array(im.convert("RGBA")).tobytes(), _opaque_rgba(blue).tobytes())
+        self.assertIn("animated", result.ui)
+
+    def test_mask_applied_to_frames_in_order(self):
+        import torch
+        red = _make_rgb(4, 3, (255, 0, 0))
+        blue = _make_rgb(4, 3, (0, 0, 255))
+        # First frame fully transparent, second fully opaque
+        mask = torch.stack([torch.zeros(3, 4), torch.ones(3, 4)])
+
+        self.node.execute(
+            image=_rgb_tensor(red), filename_prefix="PixelGrid",
+            extra_images={"image_0": _rgb_tensor(blue)}, mask=mask,
+        )
+
+        parsed = _parse_aseprite(os.path.join(self.tmpdir, "PixelGrid_00001_.aseprite"))
+        px1 = self._cel_pixels(parsed, 0)
+        px2 = self._cel_pixels(parsed, 1)
+        self.assertTrue((px1[:, :, 3] == 0).all())
+        self.assertTrue((px2[:, :, 3] == 255).all())
+        # RGB is preserved under the transparent pixels
+        self.assertTrue((px1[:, :, 0] == 255).all())
 
 
 if __name__ == "__main__":

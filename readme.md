@@ -234,6 +234,29 @@ a three- or six-digit HEX color, with or without the leading `#`.
 | --- | --- |
 | `image` | The generated solid-color image. |
 
+### 10. Pixel Grid: Save WebP + Aseprite
+
+Save sprite frames as an Aseprite file and a WebP in one step. Connect the first
+image to `image`; batch items become frames. Connect more images through the
+`extra_images` slots (use the + button to add slots) to append them as frames.
+
+After execution, a **Download .aseprite** button appears on the node, and the
+WebP shows in the node preview like any saved image.
+
+| Input | Usage |
+| --- | --- |
+| `image` | The first image. Batch items become Aseprite frames. |
+| `extra_images` | Additional images, appended as frames after the first image's batch. |
+| `filename_prefix` | Prefix for the output files. |
+| `mask` | Optional mask used as the alpha channel, applied to frames in order. |
+| `frame_duration_ms` | Frame duration in milliseconds for Aseprite frames and the animated WebP. |
+| `aap64_palette` | Embed the AAP-64 palette in the .aseprite file so it is preselected in Aseprite. When off, the palette is extracted from the images. |
+| `save_as_spritesheet` | When on, the WebP is a single spritesheet with all frames concatenated horizontally. When off, the WebP is an animated image. |
+
+| Output | Usage |
+| --- | --- |
+| `hex_palette` | The palette embedded in the .aseprite file, as comma-separated HEX colors. Connect it to Enforce Palette, Palette to Image, or HEX to Color Names. |
+
 ## Example Workflows
 
 - **Clean generated pixel art:** Image -> Autofixer -> Preview Image or Save Image.
@@ -241,6 +264,7 @@ a three- or six-digit HEX color, with or without the leading `#`.
 - **Inspect and describe colors:** Connect any `hex_palette` output to Palette to Image for swatches and HEX to Color Names for readable names.
 - **Recover a known pixel grid:** Image -> Median Fixer -> use `downscaled_image` for editing or `original_size_image` for an enlarged result.
 - **Create a flat background:** Create Solid Color Image -> Preview Image or combine it with another image.
+- **Export sprite frames:** connect each frame image to Save WebP + Aseprite (first frame to `image`, the rest to `extra_images` slots) to get an animated .aseprite file plus an animated WebP or spritesheet.
 
 ## Attribution
 
